@@ -8,37 +8,43 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.example.project.model.TodoFilter
 import org.example.project.model.TodoItem
+import org.example.project.model.TodoState
 import kotlin.random.Random
 import kotlin.random.nextULong
 
 /**
- * Todo 应用的 ViewModel（纯 Kotlin 实现）
+ * Todo 应用的 ViewModel（纯 Kotlin 实现，升级版）
  *
- * 为什么不使用 AndroidX ViewModel？
- * ================================
- * 1. AndroidX ViewModel 是 Android 平台专属的库
- * 2. 我们需要在 iOS 和 Desktop 上也能运行
- * 3. 纯 Kotlin 实现可以跨所有平台工作
+ * 升级内容（方案三：桌面工具型应用）：
+ * =================================
+ * 原版：只管理 Todo 列表
+ * 升级版：管理完整的 TodoState（列表 + 选中态 + 过滤态）
  *
- * 生命周期管理：
- * - 使用 CoroutineScope 手动管理协程生命周期
- * - 使用 SupervisorJob：一个子协程失败不会影响其他协程
- * - 调用 onCleared() 取消所有协程，避免内存泄漏
+ * 为什么要升级状态模型？
+ * ====================
+ * 桌面应用的 ViewModel 不仅管理"数据"，还管理"交互状态"：
+ * 1. 数据：todos 列表
+ * 2. 选中态：selectedTodoId（哪个 Todo 被选中了）
+ * 3. 过滤态：filter（当前显示全部/已完成/未完成）
  *
- * StateFlow 说明：
- * ===============
- * StateFlow 是 Kotlin 的响应式状态容器
- * - 类似 LiveData，但是跨平台的
- * - 始终有一个当前值（hot flow）
- * - UI 可以通过 collectAsState() 自动订阅更新
+ * 这些状态共同驱动整个 UI：
+ * - Sidebar 根据 filter 高亮对应选项
+ * - TodoListPanel 根据 filter 显示过滤后的列表，根据 selectedTodoId 高亮选中项
+ * - DetailPanel 根据 selectedTodoId 显示详情
  *
- * 使用协程的原因：
- * ==============
- * 1. 即使现在只是内存操作，使用协程也是好习惯
- * 2. 为将来添加网络请求、数据库操作等异步任务做准备
- * 3. 确保状态更新在正确的线程上执行
- * 4. Dispatchers.Main.immediate：在主线程立即执行（UI 安全）
+ * 为什么仍然是纯 Kotlin？
+ * ======================
+ * 1. 不依赖 AndroidX ViewModel（Android 专用）
+ * 2. 使用 CoroutineScope + StateFlow（跨平台）
+ * 3. 所有逻辑都在 commonMain，Android/iOS/Desktop 共享
+ *
+ * 状态管理原则：
+ * ============
+ * 1. 单一状态源：所有状态集中在一个 TodoState 对象
+ * 2. 不可变性：每次更新都创建新的 State 对象
+ * 3. 单向数据流：UI → Intent → ViewModel → State → UI
  */
 class TodoViewModel {
 
@@ -58,27 +64,46 @@ class TodoViewModel {
 
     /**
      * 私有的可变状态
-     * MutableStateFlow：可以被修改的状态流
+     * 
+     * 升级说明：
+     * ========
+     * 原版：MutableStateFlow<List<TodoItem>>
+     * 升级版：MutableStateFlow<TodoState>
+     *
+     * 为什么改为 TodoState？
+     * - 桌面应用需要管理更多状态（选中、过滤）
+     * - 统一的状态对象更容易管理
+     * - 状态更新是原子的（一次更新所有相关状态）
      */
-    private val _todos = MutableStateFlow<List<TodoItem>>(emptyList())
+    private val _state = MutableStateFlow(TodoState())
 
     /**
      * 公开的只读状态
-     * StateFlow：只能读取，不能修改（封装性）
-     * UI 层订阅这个 Flow 来获取最新的 Todo 列表
+     * 
+     * UI 层订阅这个 StateFlow 来获取最新的应用状态
+     * 包括：
+     * - state.filteredTodos（过滤后的列表）
+     * - state.selectedTodoId（当前选中项）
+     * - state.selectedTodo（选中项的详情）
+     * - state.filter（当前过滤条件）
      */
-    val todos: StateFlow<List<TodoItem>> = _todos.asStateFlow()
+    val state: StateFlow<TodoState> = _state.asStateFlow()
 
     /**
      * 添加新的 Todo
      *
      * @param title Todo 的标题
      *
+     * 升级说明：
+     * ========
+     * 原版：更新 _todos
+     * 升级版：更新 _state.todos
+     *
      * 实现细节：
      * 1. 使用 viewModelScope.launch 启动协程
-     * 2. 生成唯一 ID（使用 UUID）
+     * 2. 生成唯一 ID（使用随机数，跨平台）
      * 3. 创建新的 TodoItem
-     * 4. 更新 StateFlow（添加到列表开头）
+     * 4. 使用 copy() 更新 State（不可变性原则）
      * 5. StateFlow 更新会自动触发 UI 重组
      */
     fun addTodo(title: String) {
@@ -97,10 +122,11 @@ class TodoViewModel {
                 completed = false
             )
 
-            // 更新状态：添加到列表开头
-            // _todos.value 获取当前值
-            // listOf(newTodo) + _todos.value 创建新列表
-            _todos.value = listOf(newTodo) + _todos.value
+            // 更新状态：使用 copy() 创建新的 State 对象
+            // 添加到列表开头
+            _state.value = _state.value.copy(
+                todos = listOf(newTodo) + _state.value.todos
+            )
         }
     }
 
@@ -109,16 +135,21 @@ class TodoViewModel {
      *
      * @param todoId 要切换的 Todo 的 ID
      *
+     * 升级说明：
+     * ========
+     * 原版：只更新列表
+     * 升级版：更新列表，同时保持其他状态不变
+     *
      * 实现细节：
      * 1. 在协程中执行状态更新
      * 2. 使用 map 遍历列表，找到对应 ID 的项
      * 3. 使用 copy() 创建新对象（不可变性原则）
-     * 4. 更新 StateFlow
+     * 4. 更新整个 State
      */
     fun toggleTodo(todoId: String) {
         viewModelScope.launch {
             // 映射列表：找到目标 Todo 并切换其状态
-            _todos.value = _todos.value.map { todo ->
+            val updatedTodos = _state.value.todos.map { todo ->
                 if (todo.id == todoId) {
                     // 找到了！使用 copy() 创建新实例，只改变 completed
                     todo.copy(completed = !todo.completed)
@@ -127,6 +158,71 @@ class TodoViewModel {
                     todo
                 }
             }
+
+            // 更新整个 State
+            _state.value = _state.value.copy(todos = updatedTodos)
+        }
+    }
+
+    /**
+     * 选中一个 Todo
+     *
+     * 这是桌面应用的核心交互之一：选中态管理
+     * ======================================
+     *
+     * 为什么需要这个方法？
+     * - 桌面应用通常有"主从"结构（Master-Detail）
+     * - 左边列表 + 右边详情
+     * - 用户点击列表项 → 选中该项 → 右侧显示详情
+     *
+     * 与移动端的区别：
+     * - 移动端：点击 → 导航到详情页
+     * - 桌面端：点击 → 更新选中状态 → 详情面板自动更新
+     *
+     * 状态驱动 UI：
+     * - selectedTodoId 变化
+     * - → TodoListPanel 高亮对应行
+     * - → DetailPanel 显示对应详情
+     * - 一次状态更新，多个面板自动响应
+     *
+     * @param todoId 要选中的 Todo 的 ID
+     */
+    fun selectTodo(todoId: String) {
+        viewModelScope.launch {
+            _state.value = _state.value.copy(selectedTodoId = todoId)
+        }
+    }
+
+    /**
+     * 设置过滤条件
+     *
+     * 这是桌面应用的另一个核心交互：视图切换
+     * ======================================
+     *
+     * 为什么需要这个方法？
+     * - 桌面屏幕大，可以同时显示 Sidebar + 内容区
+     * - 用户在 Sidebar 点击 "全部/已完成/未完成"
+     * - 中间的列表区域自动更新显示对应内容
+     *
+     * 与移动端的区别：
+     * - 移动端：通常用 Tab 切换，可能是不同的"页面"
+     * - 桌面端：用 Sidebar 切换，是同一窗口的"视图过滤"
+     *
+     * 状态驱动 UI：
+     * - filter 变化
+     * - → TodoState.filteredTodos 自动重新计算
+     * - → TodoListPanel 自动显示过滤后的列表
+     * - → Sidebar 高亮当前选项
+     *
+     * 注意：
+     * - 切换过滤条件不会清除选中态
+     * - 如果选中的 Todo 不在过滤结果中，DetailPanel 会显示空状态
+     *
+     * @param filter 新的过滤条件
+     */
+    fun setFilter(filter: TodoFilter) {
+        viewModelScope.launch {
+            _state.value = _state.value.copy(filter = filter)
         }
     }
 
